@@ -46,7 +46,7 @@
     },
     {
       "name": "documentation / Validate Markdown links and terminology",
-      "command": "pwsh -NoProfile -File ./build/Test-Documentation.ps1"
+      "command": "pwsh -NoProfile -File ./build/Test-Documentation.ps1 -TreatWarningsAsErrors"
     },
     {
       "name": "nuget-package / Build, install, and import package",

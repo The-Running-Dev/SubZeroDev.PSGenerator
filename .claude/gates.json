@@ -8,7 +8,7 @@
     },
     {
       "name": "Documentation links and terminology",
-      "command": "./build/Test-Documentation.ps1"
+      "command": "./build/Test-Documentation.ps1 -TreatWarningsAsErrors"
     },
     {
       "name": "Pester (ubuntu-latest / windows-latest)",

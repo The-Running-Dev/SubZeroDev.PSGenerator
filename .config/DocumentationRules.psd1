@@ -43,6 +43,13 @@
             Source = 'README.md'
             Generator = 'build/ConvertTo-DocumentationHomepage.ps1'
             SourceParameter = 'ReadmePath'
+            # The front matter and site origin the generator used before the script came
+            # from Docs-Template; the preview (docs.ps1) reads these same values.
+            Arguments = @{
+                Title = 'PSGenerator'
+                Description = 'Generate native PowerShell modules for containerized applications.'
+                SiteUrl = 'https://psgenerator.subzerodev.com/'
+            }
         }
     )
 
