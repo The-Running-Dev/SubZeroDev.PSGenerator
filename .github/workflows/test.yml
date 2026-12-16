@@ -78,7 +78,7 @@ jobs:
 
       # verification: true
       - name: Validate Markdown links and terminology
-        run: pwsh -NoProfile -File ./build/Test-Documentation.ps1
+        run: pwsh -NoProfile -File ./build/Test-Documentation.ps1 -TreatWarningsAsErrors
 
   nuget-package:
     name: PowerShell NuGet package

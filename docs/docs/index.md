@@ -1,6 +1,6 @@
 ---
-title: PSGenerator
-description: Generate native PowerShell modules for containerized applications.
+title: 'PSGenerator'
+description: 'Generate native PowerShell modules for containerized applications.'
 sidebar_position: 1
 ---
 

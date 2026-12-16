@@ -6,7 +6,7 @@ Runs the repository Markdown link and terminology gate.
 Validates authored Markdown that the documentation site build never sees.
 
 Docusaurus already fails on unresolved links inside docs/, so this gate covers
-the rest: root and design/ Markdown such as README.md and design/30-slices.md, and cross-file relative
+the rest: root Markdown such as README.md and TODO.md, and cross-file relative
 links and heading anchors everywhere.
 
 Relative link targets must exist on disk, and a #fragment must match a heading
@@ -22,6 +22,11 @@ One or more files or directories to scan. Defaults to the repository root.
 
 .PARAMETER SettingsPath
 Rules file to apply. Defaults to .config/DocumentationRules.psd1.
+
+.PARAMETER TreatWarningsAsErrors
+Fail the gate on any finding, including 'Warning' severity (currently
+Terminology only). Without this switch, only 'Error' findings fail the gate;
+warnings are printed but do not block.
 #>
 [CmdletBinding()]
 param (
@@ -31,13 +36,69 @@ param (
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
-    [string] $SettingsPath
+    [string] $SettingsPath,
+
+    [Parameter()]
+    [switch] $TreatWarningsAsErrors
 )
 
 Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 
-$repositoryRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+function Find-DocumentationRepositoryRoot {
+    <#
+    .SYNOPSIS
+    Walks upward from a starting path to the nearest directory containing
+    '.git', which may be a directory (a normal clone) or a file (a submodule
+    or worktree). Not '..' from the script: this script can be installed at
+    any depth via -ScriptDir, so the root cannot be assumed to be one level up.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $StartPath
+    )
+
+    $current = [IO.Path]::GetFullPath($StartPath)
+    while ($true) {
+        if (Test-Path -LiteralPath (Join-Path $current '.git')) {
+            return $current
+        }
+
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrEmpty($parent) -or $parent -eq $current) {
+            throw [System.IO.DirectoryNotFoundException]::new(
+                "Could not locate the repository root above '$StartPath': " +
+                "no '.git' was found in any parent directory."
+            )
+        }
+        $current = $parent
+    }
+}
+
+# Normally this script lives inside the project it checks, so its own location
+# finds the root. It can also run from outside one -- the published image exposes
+# it as Invoke-DocsTest from /PSModule/Scripts, where no '.git' exists above it --
+# so fall back to the working directory, which is the mounted project. The script
+# location is tried first so a consumer's installed copy keeps resolving to its
+# own repository even when invoked from elsewhere.
+$repositoryRoot = $null
+foreach ($start in @($PSScriptRoot, (Get-Location).Path)) {
+    if ([string]::IsNullOrWhiteSpace($start)) { continue }
+    try {
+        $repositoryRoot = Find-DocumentationRepositoryRoot -StartPath $start
+        break
+    }
+    catch [System.IO.DirectoryNotFoundException] {
+        continue
+    }
+}
+
+if (-not $repositoryRoot) {
+    throw [System.IO.DirectoryNotFoundException]::new(
+        "Could not locate the repository root from '$PSScriptRoot' or " +
+        "'$((Get-Location).Path)': no '.git' was found in any parent directory."
+    )
+}
 
 if (-not $PSBoundParameters.ContainsKey('SettingsPath')) {
     $SettingsPath = Join-Path $repositoryRoot '.config' 'DocumentationRules.psd1'
@@ -89,27 +150,36 @@ function Test-ExcludedDocumentationPath {
         }
     }
 
-    if ($Settings.Contains('GeneratedFiles')) {
-        foreach ($generated in @($Settings.GeneratedFiles)) {
-            if ($generated -isnot [Collections.IDictionary] -or
-                -not $generated.Contains('Path') -or
-                $generated.Path -isnot [string] -or
-                [string]::IsNullOrWhiteSpace($generated.Path) -or
-                [IO.Path]::IsPathRooted($generated.Path)) {
-                continue
-            }
-
-            $generatedRelativePath = $generated.Path.Replace('\', '/')
-            if ($generatedRelativePath.StartsWith('./')) {
-                $generatedRelativePath = $generatedRelativePath.Substring(2)
-            }
-            if ($RelativePath -eq $generatedRelativePath) {
-                return $true
-            }
-        }
-    }
-
     return $false
+}
+
+function Get-MarkdownFileWithoutExcludedSegment {
+    <#
+    .SYNOPSIS
+    Recurses a directory for *.md files, pruning excluded segments as it goes.
+
+    .DESCRIPTION
+    Walks one directory level at a time instead of Get-ChildItem -Recurse, so a
+    directory whose name matches ExcludedSegments is never descended into. On a
+    tree with a populated node_modules/, that is the difference between reading
+    every file it contains and reading none of them.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $Directory,
+
+        [Parameter(Mandatory)]
+        [string[]] $ExcludedSegment
+    )
+
+    Get-ChildItem -LiteralPath $Directory -File -Filter '*.md'
+
+    foreach ($child in Get-ChildItem -LiteralPath $Directory -Directory) {
+        if ($ExcludedSegment -contains $child.Name) {
+            continue
+        }
+        Get-MarkdownFileWithoutExcludedSegment -Directory $child.FullName -ExcludedSegment $ExcludedSegment
+    }
 }
 
 function Get-DocumentationFile {
@@ -133,7 +203,7 @@ function Get-DocumentationFile {
             Get-Item -LiteralPath $resolved
         }
         elseif (Test-Path -LiteralPath $resolved -PathType Container) {
-            Get-ChildItem -LiteralPath $resolved -Filter '*.md' -Recurse -File
+            Get-MarkdownFileWithoutExcludedSegment -Directory $resolved -ExcludedSegment $Settings.ExcludedSegments
         }
         else {
             throw [System.IO.FileNotFoundException]::new(
@@ -222,7 +292,13 @@ function ConvertTo-HeadingSlug {
     $value = [regex]::Replace($value, '[`*_~]', '')
     $value = $value.Trim().ToLowerInvariant()
     $value = [regex]::Replace($value, '[^a-z0-9 \-]', '')
-    $value = [regex]::Replace($value, '\s+', '-')
+    # One hyphen per space, not one per run of whitespace. GitHub strips the
+    # punctuation and hyphenates each remaining space, so '## Phase 1 — Fixes'
+    # anchors as '#phase-1--fixes' with the doubled hyphen the removed em dash
+    # leaves behind. Collapsing here produced '#phase-1-fixes', so a file whose
+    # anchors worked on GitHub failed this gate and vice versa -- and the same
+    # files are read in both places.
+    $value = [regex]::Replace($value, '\s', '-')
 
     return $value.Trim('-')
 }
@@ -279,6 +355,33 @@ function Get-DocumentationAnchor {
 
 $anchorCache = @{}
 
+function Test-DocumentationPathInsideRoot {
+    <#
+    .SYNOPSIS
+    True when a resolved path lies at or below the repository root. Compared by
+    path segment, not string prefix, so a sibling folder whose name starts with
+    the root's name is outside too.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [string] $FullPath,
+
+        [Parameter(Mandatory)]
+        [string] $Root
+    )
+
+    # GetRelativePath climbs with '..' segments when the path leaves the root,
+    # and returns the path itself, still rooted, when no relative form exists
+    # (another drive on Windows).
+    $fromRoot = [IO.Path]::GetRelativePath($Root, $FullPath)
+    if ([IO.Path]::IsPathRooted($fromRoot)) {
+        return $false
+    }
+
+    $first = $fromRoot.Split([char[]] @('\', '/'), 2)[0]
+    return $first -ne '..'
+}
+
 function Get-CachedDocumentationAnchor {
     param (
         [Parameter(Mandatory)]
@@ -326,6 +429,92 @@ function New-DocumentationFinding {
     }
 }
 
+function Read-MarkdownInlineLink {
+    <#
+    .SYNOPSIS
+        Extract the destination of every inline Markdown link on one line.
+
+    .DESCRIPTION
+        A scanner rather than a regular expression, because the bare destination
+        form admits parentheses nested to arbitrary depth and that is not a
+        regular language. The prior expression handled one level -- '(bar)' but
+        not '((bar))' -- and a destination it could not match was skipped
+        silently rather than reported, which looks identical to a check that
+        passed.
+
+        Handles both destination forms Markdown defines. An angle-bracket
+        destination runs to its closing '>' and is the only way to write a
+        target containing a space. A bare destination runs until whitespace or
+        until the ')' that closes the link, tracking depth so an interior pair
+        is consumed rather than mistaken for the close.
+
+        Returns the destination without its angle brackets, and a 1-based column
+        pointing at the destination itself rather than at the link.
+    #>
+    param (
+        [Parameter(Mandatory)]
+        [AllowEmptyString()]
+        [string] $Line
+    )
+
+    $found = @()
+
+    foreach ($start in [regex]::Matches($Line, '!?\[[^\]]*\]\(')) {
+        $i = $start.Index + $start.Length
+        while ($i -lt $Line.Length -and [char]::IsWhiteSpace($Line[$i])) { $i++ }
+        if ($i -ge $Line.Length) { continue }
+
+        $valueStart = $i
+        $value = $null
+
+        if ($Line[$i] -eq '<') {
+            $close = $Line.IndexOf('>', $i + 1)
+            if ($close -lt 0) { continue }          # unterminated; not a link
+            $valueStart = $i + 1
+            $value = $Line.Substring($valueStart, $close - $valueStart)
+            $i = $close + 1
+        }
+        else {
+            $depth = 0
+            while ($i -lt $Line.Length) {
+                $char = $Line[$i]
+                if ([char]::IsWhiteSpace($char)) { break }
+                if ($char -eq '(') { $depth++ }
+                elseif ($char -eq ')') {
+                    if ($depth -eq 0) { break }     # this ')' closes the link
+                    $depth--
+                }
+                $i++
+            }
+            if ($depth -ne 0) { continue }          # unbalanced; not a destination
+            $value = $Line.Substring($valueStart, $i - $valueStart)
+        }
+
+        if ([string]::IsNullOrEmpty($value)) { continue }
+
+        # An optional title may sit between the destination and the close.
+        $j = $i
+        while ($j -lt $Line.Length -and [char]::IsWhiteSpace($Line[$j])) { $j++ }
+        if ($j -lt $Line.Length -and $Line[$j] -eq '"') {
+            $close = $Line.IndexOf('"', $j + 1)
+            if ($close -lt 0) { continue }
+            $j = $close + 1
+            while ($j -lt $Line.Length -and [char]::IsWhiteSpace($Line[$j])) { $j++ }
+        }
+
+        # Without a closing ')' this is not an inline link, so reporting its
+        # "destination" would invent a finding the document does not contain.
+        if ($j -ge $Line.Length -or $Line[$j] -ne ')') { continue }
+
+        $found += [pscustomobject]@{
+            Value = $value
+            Column = $valueStart + 1
+        }
+    }
+
+    return $found
+}
+
 function Test-DocumentationLink {
     param (
         [Parameter(Mandatory)]
@@ -350,14 +539,10 @@ function Test-DocumentationLink {
         $lineNumber = $index + 1
         $targets = @()
 
-        foreach ($match in [regex]::Matches(
-                $MaskedLine[$index],
-                '!?\[[^\]]*\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)')) {
-            $targets += [pscustomobject]@{
-                Value = $match.Groups[1].Value
-                Column = $match.Groups[1].Index + 1
-            }
-        }
+        # Inline links are scanned rather than matched, because a bare
+        # destination may nest parentheses to any depth and no character class
+        # can follow that. See Read-MarkdownInlineLink.
+        $targets += Read-MarkdownInlineLink -Line $MaskedLine[$index]
 
         foreach ($match in [regex]::Matches(
                 $MaskedLine[$index],
@@ -402,6 +587,19 @@ function Test-DocumentationLink {
 
             $decoded = [uri]::UnescapeDataString($filePart)
             $resolved = [IO.Path]::GetFullPath((Join-Path $directory $decoded))
+
+            # A target outside the repository resolves against whatever the
+            # checking machine has there, so it is refused even when it exists.
+            if (-not (Test-DocumentationPathInsideRoot -FullPath $resolved -Root $Root)) {
+                New-DocumentationFinding `
+                    -RelativePath $relativePath `
+                    -Line $lineNumber `
+                    -Column $target.Column `
+                    -Severity 'Error' `
+                    -Rule 'MarkdownLink' `
+                    -Message "Link target '$filePart' resolves outside the repository root."
+                continue
+            }
 
             if (-not (Test-Path -LiteralPath $resolved)) {
                 New-DocumentationFinding `
@@ -480,39 +678,6 @@ function Test-GeneratedDocumentationFile {
         [string] $Root
     )
 
-    $requiredProperties = @('Path', 'Source', 'Generator', 'SourceParameter')
-    $invalidProperties = @(
-        foreach ($propertyName in $requiredProperties) {
-            if (-not $Definition.Contains($propertyName) -or
-                $Definition[$propertyName] -isnot [string] -or
-                [string]::IsNullOrWhiteSpace($Definition[$propertyName])) {
-                $propertyName
-            }
-        }
-    )
-    if ($invalidProperties.Count -gt 0) {
-        $findingPath = if ($Definition.Contains('Path') -and
-            $Definition.Path -is [string] -and
-            -not [string]::IsNullOrWhiteSpace($Definition.Path)) {
-            $Definition.Path
-        }
-        else {
-            '.config/DocumentationRules.psd1'
-        }
-
-        New-DocumentationFinding `
-            -RelativePath $findingPath `
-            -Line 1 `
-            -Column 1 `
-            -Severity 'Error' `
-            -Rule 'GeneratedFile' `
-            -Message (
-                'Invalid GeneratedFiles entry: required field(s) must be non-empty strings: ' +
-                ($invalidProperties -join ', ') + '.'
-            )
-        return
-    }
-
     # Repository configuration uses paths relative to the root; an absolute path
     # is honored as-is so a fixture can point somewhere else entirely.
     $resolve = {
@@ -539,6 +704,16 @@ function Test-GeneratedDocumentationFile {
 
     # Splatting needs a variable; an inline hashtable would be passed positionally.
     $generatorArguments = @{ $Definition.SourceParameter = $sourcePath }
+
+    # Optional per-project values, such as the front matter title or the site
+    # origin to rewrite. Kept in configuration so the generator itself stays
+    # free of any one project's details.
+    if ($Definition.ContainsKey('Arguments') -and $Definition.Arguments) {
+        foreach ($argument in $Definition.Arguments.GetEnumerator()) {
+            $generatorArguments[$argument.Key] = $argument.Value
+        }
+    }
+
     $expected = (& $generatorPath @generatorArguments) -join "`n"
     $actual = ([IO.File]::ReadAllText($generatedPath)) -replace "`r`n?", "`n"
 
@@ -608,10 +783,33 @@ if ($findings.Count -gt 0) {
             "[$($finding.Severity)] $($finding.Rule): $($finding.Message)"
         )
     }
-
-    throw "Documentation checks failed with $($findings.Count) finding(s)."
 }
 
-Write-Host (
-    "Documentation checks passed across $($documentationFiles.Count) Markdown file(s)."
-) -ForegroundColor Green
+# Only 'Warning' is non-blocking. Anything else blocks, rather than matching
+# 'Error' exactly -- a rule added later with a new or mistyped severity should
+# fail loudly instead of being silently reported and passed over.
+$warningFindings = @($findings | Where-Object Severity -eq 'Warning')
+$blockingFindings = @($findings | Where-Object Severity -ne 'Warning')
+
+if ($blockingFindings.Count -gt 0) {
+    throw (
+        "Documentation checks failed with $($blockingFindings.Count) error(s), " +
+        "$($warningFindings.Count) warning(s)."
+    )
+}
+
+if ($TreatWarningsAsErrors -and $warningFindings.Count -gt 0) {
+    throw "Documentation checks failed with $($warningFindings.Count) warning(s) (-TreatWarningsAsErrors)."
+}
+
+if ($warningFindings.Count -gt 0) {
+    Write-Host (
+        "Documentation checks passed across $($documentationFiles.Count) Markdown file(s), " +
+        "with $($warningFindings.Count) warning(s)."
+    ) -ForegroundColor Yellow
+}
+else {
+    Write-Host (
+        "Documentation checks passed across $($documentationFiles.Count) Markdown file(s)."
+    ) -ForegroundColor Green
+}

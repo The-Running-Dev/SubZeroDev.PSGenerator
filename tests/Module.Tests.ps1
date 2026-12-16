@@ -4003,6 +4003,25 @@ Describe 'Test-Documentation script' {
 
             $root = Join-Path $TestDrive $Name
             New-Item -Path $root -ItemType Directory -Force | Out-Null
+
+            # The gate finds the repository root from its own location and
+            # refuses links that resolve outside it, so each fixture is its own
+            # root: a .git marker plus a copy of the script beside it.
+            New-Item -Path (Join-Path $root '.git') -ItemType Directory -Force | Out-Null
+            New-Item -Path (Join-Path $root 'build') -ItemType Directory -Force | Out-Null
+            Copy-Item -LiteralPath $documentationScript -Destination (Join-Path $root 'build' 'Test-Documentation.ps1')
+
+            # Same terminology and exclusion rules as the repository, minus its
+            # generated-file entries, which name files a fixture does not have.
+            $realRules = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '..' '.config' 'DocumentationRules.psd1')
+            $quote = { param($Text) "'" + ([string]$Text).Replace("'", "''") + "'" }
+            $ruleLine = foreach ($rule in $realRules.Terminology) {
+                '        @{{ Required = {0}; Variants = @({1}) }}' -f (& $quote $rule.Required), ((@($rule.Variants) | ForEach-Object { & $quote $_ }) -join ', ')
+            }
+            $segmentLine = @($realRules.ExcludedSegments) | ForEach-Object { '        ' + (& $quote $_) }
+            New-Item -Path (Join-Path $root '.config') -ItemType Directory -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $root '.config' 'DocumentationRules.psd1') -Encoding utf8 -Value (
+                @('@{', '    Terminology = @(') + $ruleLine + @('    )', '    ExcludedSegments = @(') + $segmentLine + @('    )', '    ExcludedFiles = @()', '    GeneratedFiles = @()', '}'))
             foreach ($entry in $File.GetEnumerator()) {
                 $destination = Join-Path $root $entry.Key
                 $parent = Split-Path -Parent $destination
@@ -4024,7 +4043,9 @@ Describe 'Test-Documentation script' {
             $outputPath = Join-Path $TestDrive ('gate-{0}.txt' -f [guid]::NewGuid())
             $failed = $false
             try {
-                & $documentationScript -Path $Path 6> $outputPath
+                $fixtureScript = Join-Path $Path 'build' 'Test-Documentation.ps1'
+                $scriptToRun = if (Test-Path -LiteralPath $fixtureScript -PathType Leaf) { $fixtureScript } else { $documentationScript }
+                & $scriptToRun -Path $Path -TreatWarningsAsErrors 6> $outputPath
             }
             catch {
                 $failed = $true
