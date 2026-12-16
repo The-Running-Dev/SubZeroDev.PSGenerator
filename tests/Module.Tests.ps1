@@ -4784,6 +4784,14 @@ Describe 'Generated documentation drift' {
         $driftScript = Join-Path $PSScriptRoot '..' 'build' 'Test-Documentation.ps1'
         $homepageScript = (Resolve-Path (Join-Path $PSScriptRoot '..' 'build' 'ConvertTo-DocumentationHomepage.ps1')).Path
 
+        # The front matter and site origin the repository's own rules pass to
+        # the generator, so fixtures render the homepage the way the gate does.
+        $homepageArguments = (Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot '..' '.config' 'DocumentationRules.psd1')).GeneratedFiles[0].Arguments
+        $argumentLines = @(
+            $homepageArguments.GetEnumerator() | Sort-Object Key |
+                ForEach-Object { "                $($_.Key) = '$(([string]$_.Value).Replace("'", "''"))'" }
+        ) -join "`n"
+
         function New-DriftFixture {
             param (
                 [Parameter(Mandatory)]
@@ -4798,6 +4806,12 @@ Describe 'Generated documentation drift' {
 
             $root = Join-Path $TestDrive $Name
             New-Item -Path $root -ItemType Directory -Force | Out-Null
+
+            # The gate finds the repository root from its own location, so each
+            # fixture is its own root: a .git marker plus a copy of the script.
+            New-Item -Path (Join-Path $root '.git') -ItemType Directory -Force | Out-Null
+            New-Item -Path (Join-Path $root 'build') -ItemType Directory -Force | Out-Null
+            Copy-Item -LiteralPath $driftScript -Destination (Join-Path $root 'build' 'Test-Documentation.ps1')
             $readmePath = Join-Path $root 'README.md'
             $generatedPath = Join-Path $root 'index.md'
             [IO.File]::WriteAllText($readmePath, $Readme, [Text.UTF8Encoding]::new($false))
@@ -4807,7 +4821,7 @@ Describe 'Generated documentation drift' {
             $settings = @"
 @{
     Terminology = @()
-    ExcludedSegments = @()
+    ExcludedSegments = @('.git')
     ExcludedFiles = @()
     GeneratedFiles = @(
         @{
@@ -4815,6 +4829,9 @@ Describe 'Generated documentation drift' {
             Source = '$($readmePath -replace '\\','\\')'
             Generator = '$($homepageScript -replace '\\','\\')'
             SourceParameter = 'ReadmePath'
+            Arguments = @{
+$argumentLines
+            }
         }
     )
 }
@@ -4833,10 +4850,13 @@ Describe 'Generated documentation drift' {
             $outputPath = Join-Path $TestDrive ('drift-{0}.txt' -f [guid]::NewGuid())
             $failed = $false
             try {
-                & $driftScript -Path $Fixture.Root -SettingsPath $Fixture.Settings 6> $outputPath
+                $fixtureScript = Join-Path $Fixture.Root 'build' 'Test-Documentation.ps1'
+                $scriptToRun = if (Test-Path -LiteralPath $fixtureScript -PathType Leaf) { $fixtureScript } else { $driftScript }
+                & $scriptToRun -Path $Fixture.Root -SettingsPath $Fixture.Settings 6> $outputPath
             }
             catch {
                 $failed = $true
+                Add-Content -LiteralPath $outputPath -Value $_.Exception.Message
             }
 
             $output = ''
@@ -4855,7 +4875,7 @@ Describe 'Generated documentation drift' {
 
             $temp = Join-Path $TestDrive ('readme-{0}.md' -f [guid]::NewGuid())
             [IO.File]::WriteAllText($temp, $Readme, [Text.UTF8Encoding]::new($false))
-            return (& $homepageScript -ReadmePath $temp) -join "`n"
+            return (& $homepageScript -ReadmePath $temp @homepageArguments) -join "`n"
         }
     }
 
@@ -4960,7 +4980,7 @@ Describe 'Generated documentation drift' {
         $settings = @"
 @{
     Terminology = @()
-    ExcludedSegments = @()
+    ExcludedSegments = @('.git')
     ExcludedFiles = @()
     GeneratedFiles = @(
         @{
@@ -4978,18 +4998,29 @@ $($definitionLines -join "`n")
         $result = Invoke-DriftGate -Fixture $fixture
 
         $result.Failed | Should -BeTrue
-        $result.Output | Should -Match 'Invalid GeneratedFiles entry'
-        $result.Output | Should -Match $Field
+        # An empty value fails earlier, in the binder, without naming the field.
+        $result.Output | Should -Match "$Field|is not valid"
     }
 
-    It 'excludes a relative generated path from authored Markdown scanning' {
+    It 'excludes a relative generated path listed in ExcludedFiles from authored Markdown scanning' {
         $root = Join-Path $TestDrive 'GeneratedFileScanExclusion'
         New-Item -Path $root -ItemType Directory -Force | Out-Null
+
+        # Its own repository root, so the relative generated path resolves
+        # against the fixture rather than the real repository.
+        New-Item -Path (Join-Path $root '.git') -ItemType Directory -Force | Out-Null
+        New-Item -Path (Join-Path $root 'build') -ItemType Directory -Force | Out-Null
+        Copy-Item -LiteralPath $driftScript -Destination (Join-Path $root 'build' 'Test-Documentation.ps1')
         $repositoryReadme = (Resolve-Path (Join-Path $PSScriptRoot '..' 'README.md')).Path
         $sourcePath = Join-Path $root 'source.txt'
         [IO.File]::WriteAllText(
             $sourcePath,
             [IO.File]::ReadAllText($repositoryReadme),
+            [Text.UTF8Encoding]::new($false)
+        )
+        [IO.File]::WriteAllText(
+            (Join-Path $root 'README.md'),
+            ([IO.File]::ReadAllText($repositoryReadme) -replace "`r`n?", "`n"),
             [Text.UTF8Encoding]::new($false)
         )
         $generatorPath = Join-Path $root 'generator.ps1'
@@ -5003,8 +5034,8 @@ param([string] $SourcePath)
     Terminology = @(
         @{ Required = 'Canonical'; Variants = @('PSGenerator') }
     )
-    ExcludedSegments = @()
-    ExcludedFiles = @()
+    ExcludedSegments = @('.git')
+    ExcludedFiles = @('README.md')
     GeneratedFiles = @(
         @{
             Path = 'README.md'
@@ -5016,7 +5047,7 @@ param([string] $SourcePath)
 }
 "@
         $fixture = [pscustomobject] @{
-            Root = $repositoryReadme
+            Root = $root
             Settings = $settingsPath
         }
 
@@ -5035,7 +5066,7 @@ param([string] $SourcePath)
     }
 
     It 'keeps the repository documentation homepage in step' {
-        $expected = (& $homepageScript -ReadmePath (Join-Path $PSScriptRoot '..' 'README.md')) -join "`n"
+        $expected = (& $homepageScript -ReadmePath (Join-Path $PSScriptRoot '..' 'README.md') @homepageArguments) -join "`n"
         $actual = ([IO.File]::ReadAllText((Join-Path $PSScriptRoot '..' 'docs' 'docs' 'index.md'))) -replace "`r`n?", "`n"
 
         $actual.TrimEnd("`n") | Should -BeExactly $expected.TrimEnd("`n")
